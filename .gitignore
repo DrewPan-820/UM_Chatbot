@@ -8,3 +8,5 @@ um_application_chatbox/media/
 **/__pycache__/
 *.pyc
 .DS_Store
+
+RAG-Challenge-2/
