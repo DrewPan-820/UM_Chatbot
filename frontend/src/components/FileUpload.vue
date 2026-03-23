@@ -19,6 +19,22 @@
       <div class="upload-tip">支持 PDF 格式</div>
     </el-upload>
 
+    <!-- 标签预设（可选） -->
+    <div class="tag-presets">
+      <el-input
+        v-model="presetFaculty"
+        placeholder="学院 Faculty（可选，留空自动识别）"
+        size="small"
+        clearable
+      />
+      <el-input
+        v-model="presetProgramme"
+        placeholder="专业 Programme（可选，留空自动识别）"
+        size="small"
+        clearable
+      />
+    </div>
+
     <!-- 文件列表 -->
     <div class="file-list" v-if="fileList.length > 0">
       <div
@@ -126,6 +142,8 @@ import { ElMessage } from 'element-plus'
 
 const uploadRef = ref(null)
 const uploading = ref(false)
+const presetFaculty = ref('')
+const presetProgramme = ref('')
 
 const fileList = ref([])
 
@@ -188,7 +206,7 @@ async function handleUpload(index) {
   try {
     const result = await uploadDocument(file.raw, (percent) => {
       file.progress = percent
-    })
+    }, { faculty: presetFaculty.value, programme: presetProgramme.value })
 
     file.status = 'success'
     file.chunkCount = result.chunk_count
@@ -262,6 +280,13 @@ function handleClearAll() {
   font-size: 12px;
   color: var(--text-secondary);
   margin-top: 4px;
+}
+
+/* ---- 标签预设 ---- */
+.tag-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 /* ---- 文件列表 ---- */

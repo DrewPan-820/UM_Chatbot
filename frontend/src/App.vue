@@ -10,6 +10,7 @@
       </div>
 
       <div class="sidebar-body">
+        <!-- 账号信息 -->
         <div class="sidebar-section-title">
           <el-icon><User /></el-icon>
           <span style="margin-left: 4px">当前账号</span>
@@ -28,25 +29,23 @@
           <el-button text size="small" type="danger" @click="handleLogout">退出登录</el-button>
         </div>
 
-        <!-- 文档管理区 -->
-        <div class="sidebar-section-title">
-          <el-icon><FolderOpened /></el-icon>
-          <span style="margin-left: 4px">
-            {{ isAdmin ? '知识库文档（Admin）' : '个人文件上传（User）' }}
-          </span>
-        </div>
-        <FileUpload v-if="isAdmin" />
-        <ProfileUpload
-          v-else
-          @suggested-questions="handleSuggestedQuestions"
-          @focus-chat="handleFocusChat"
-        />
-        <AdminProfileJobs v-if="isAdmin" />
+        <!-- User 模式：个人文件 + 记忆管理 -->
+        <template v-if="!isAdmin">
+          <div class="sidebar-section-title">
+            <el-icon><FolderOpened /></el-icon>
+            <span style="margin-left: 4px">个人文件上传</span>
+          </div>
+          <ProfileUpload
+            ref="profileUploadRef"
+            @suggested-questions="handleSuggestedQuestions"
+            @focus-chat="handleFocusChat"
+            @clear-short-memory="handleClearShortTermMemory"
+          />
+        </template>
 
-        <!-- 分割线 -->
         <el-divider style="margin: 20px 0; border-color: var(--border-color)" />
 
-        <!-- 设置信息 -->
+        <!-- 系统信息 -->
         <div class="sidebar-section-title">
           <el-icon><InfoFilled /></el-icon>
           <span style="margin-left: 4px">系统信息</span>
@@ -69,26 +68,64 @@
     <!-- ========== 主内容区 ========== -->
     <main class="main-content">
       <div class="main-header">
-        <div style="display: flex; align-items: center; gap: 10px">
+        <div class="header-left">
           <el-button
             text
             :icon="sidebarCollapsed ? Expand : Fold"
             @click="sidebarCollapsed = !sidebarCollapsed"
             class="toggle-sidebar-btn"
           />
-          <h3>留学申请智能问答</h3>
-          <el-tag size="small" effect="plain" round>
-            {{ isAdmin ? 'Admin 视图' : 'User 视图' }}
-          </el-tag>
+
+          <!-- Admin 导航 Tab -->
+          <template v-if="isAdmin">
+            <div class="nav-tabs">
+              <button
+                class="nav-tab"
+                :class="{ active: activeTab === 'chat' }"
+                @click="activeTab = 'chat'"
+              >
+                <el-icon><ChatDotRound /></el-icon>
+                智能问答
+              </button>
+              <button
+                class="nav-tab"
+                :class="{ active: activeTab === 'kb' }"
+                @click="activeTab = 'kb'"
+              >
+                <el-icon><FolderOpened /></el-icon>
+                知识库管理
+              </button>
+              <button
+                class="nav-tab"
+                :class="{ active: activeTab === 'profiles' }"
+                @click="activeTab = 'profiles'"
+              >
+                <el-icon><User /></el-icon>
+                画像任务
+              </button>
+            </div>
+          </template>
+          <template v-else>
+            <h3>留学申请智能问答</h3>
+          </template>
         </div>
-        <div class="header-actions">
+
+        <div class="header-actions" v-if="activeTab === 'chat' || !isAdmin">
           <el-button text :icon="Delete" @click="handleClearChat" :disabled="!hasMessages">
             清空对话
           </el-button>
         </div>
       </div>
 
-      <ChatPanel ref="chatPanelRef" :profile-follow-ups="profileFollowUps" />
+      <!-- 内容区：按 Tab 切换 -->
+      <ChatPanel
+        v-show="activeTab === 'chat' || !isAdmin"
+        ref="chatPanelRef"
+        :profile-follow-ups="profileFollowUps"
+        @profile-updated="handleProfileRefresh"
+      />
+      <AdminKnowledgeBase v-if="isAdmin && activeTab === 'kb'" />
+      <AdminProfileJobs v-if="isAdmin && activeTab === 'profiles'" class="profile-jobs-page" />
     </main>
   </div>
 </template>
@@ -98,9 +135,9 @@ import { ref, computed, onMounted } from 'vue'
 import { Expand, Fold, Delete } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import ChatPanel from './components/ChatPanel.vue'
-import FileUpload from './components/FileUpload.vue'
 import ProfileUpload from './components/ProfileUpload.vue'
 import AdminProfileJobs from './components/AdminProfileJobs.vue'
+import AdminKnowledgeBase from './components/AdminKnowledgeBase.vue'
 import AuthPanel from './components/AuthPanel.vue'
 import {
   apiClient,
@@ -114,29 +151,32 @@ import {
 const sidebarCollapsed = ref(false)
 const backendStatus = ref('checking')
 const chatPanelRef = ref(null)
+const profileUploadRef = ref(null)
 const currentUser = ref(null)
 const isAuthed = ref(false)
 const isAdmin = computed(() => currentUser.value?.role === 'admin')
 const profileFollowUps = ref([])
+const activeTab = ref('chat')
 
 const hasMessages = computed(() => {
   return chatPanelRef.value?.messages?.length > 0
 })
 
 function handleClearChat() {
-  if (chatPanelRef.value) {
-    chatPanelRef.value.messages = []
-    chatPanelRef.value.sessionId = ''
+  if (chatPanelRef.value?.clearLocalChat) {
+    chatPanelRef.value.clearLocalChat(true)
   }
 }
 
-// 检测后端状态（轻量 GET 请求，不走 RAG 链）
+async function handleClearShortTermMemory() {
+  handleClearChat()
+}
+
 async function checkBackendStatus() {
   try {
     await apiClient.get('/health', { timeout: 5000 })
     backendStatus.value = 'online'
   } catch (err) {
-    // 有 HTTP 响应说明后端在线（即使是 4xx/5xx）
     if (err.response) {
       backendStatus.value = 'online'
     } else {
@@ -177,19 +217,23 @@ function handleFocusChat() {
   sidebarCollapsed.value = true
 }
 
+function handleProfileRefresh() {
+  if (profileUploadRef.value?.loadExistingProfile) {
+    profileUploadRef.value.loadExistingProfile()
+  }
+}
+
 async function handleLogout() {
   try {
     await logout()
   } catch {
-    // 忽略后端退出失败，前端仍清理本地会话
+    // ignore
   } finally {
     clearAuthSession()
     currentUser.value = null
     isAuthed.value = false
-    if (chatPanelRef.value) {
-      chatPanelRef.value.messages = []
-      chatPanelRef.value.sessionId = ''
-    }
+    activeTab.value = 'chat'
+    handleClearChat()
     ElMessage.success('已退出登录')
   }
 }
@@ -223,13 +267,59 @@ onMounted(() => {
   color: var(--text-primary) !important;
 }
 
-/* ---- Header 操作 ---- */
+/* ---- Header ---- */
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .header-actions :deep(.el-button) {
   color: var(--text-secondary);
 }
 
 .header-actions :deep(.el-button:hover) {
   color: var(--text-primary);
+}
+
+/* ---- Nav Tabs ---- */
+.nav-tabs {
+  display: flex;
+  gap: 4px;
+  background: var(--bg-tertiary);
+  border-radius: 8px;
+  padding: 3px;
+}
+
+.nav-tab {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 14px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  cursor: pointer;
+  transition: all 0.2s;
+  white-space: nowrap;
+}
+
+.nav-tab:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.nav-tab.active {
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+
+.nav-tab .el-icon {
+  font-size: 14px;
 }
 
 /* ---- 系统信息 ---- */
@@ -267,5 +357,22 @@ onMounted(() => {
 .account-value {
   color: var(--text-primary);
   font-size: 13px;
+}
+
+/* ---- Admin 画像任务全屏视图 ---- */
+.profile-jobs-page {
+  padding: 24px 32px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.profile-jobs-page :deep(.admin-jobs) {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+
+.profile-jobs-page :deep(.job-list) {
+  max-height: none;
 }
 </style>

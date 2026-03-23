@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-import tempfile
+import hashlib
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -37,18 +37,19 @@ from rest_framework.views import APIView
 
 from chat_api.serializers import (
     ChatQuerySerializer,
+    ChatResumeSerializer,
     FileUploadResponseSerializer,
     LoginSerializer,
     ProfileConfirmSerializer,
     ProfileUpdateSerializer,
     RegisterSerializer,
 )
-from chat_api.models import ProfileVersion, ResumeParseJob, UserProfile
-from rag_engine.chain import get_rag_runner
+from chat_api.models import KnowledgeDocument, KnowledgeParentChunk, ProfileVersion, ResumeParseJob, UserProfile
 from rag_engine.data_pipeline.loaders import load_pdf
-from rag_engine.data_pipeline.splitters import split_documents
+from rag_engine.data_pipeline.splitters import split_documents, split_documents_with_parents
+from rag_engine.data_pipeline.tagger import tag_chunks
 from rag_engine.vector_store.retriever import VectorRetriever
-from rag_engine.config import get_config
+from rag_engine.config import get_config, RAGConfig
 from pypdf import PdfReader
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -232,14 +233,29 @@ def _llm_profile_extract(text: str) -> tuple[dict[str, Any], float, dict[str, fl
     return profile, confidence, field_confidence
 
 
+_LANG_FLAT_TO_TEST_TYPE = {
+    "ielts": "IELTS",
+    "toefl": "TOEFL",
+    "pte": "PTE",
+    "gre": "GRE",
+    "gmat": "GMAT",
+    "duolingo": "Duolingo",
+    "muet": "MUET",
+}
+
+
 def _normalize_profile(profile: dict[str, Any]) -> dict[str, Any]:
-    """将多段经历字段归一化，并回填摘要字段，便于聊天链路稳定使用。"""
-    # 兜底字段存在性
+    """将 LLM 提取结果归一化到标准画像 Schema。
+
+    核心逻辑：
+    1. education_history → 回填 school/major 等摘要字段
+    2. 平坦语言字段 (ielts/toefl/…) → 收拢到 language_tests 数组，然后删除
+    """
     profile.setdefault("education_history", [])
     profile.setdefault("work_experience", [])
     profile.setdefault("language_tests", [])
 
-    # 回填 education 摘要（优先使用最近一段）
+    # ---- 回填 education 摘要 ----
     edu = None
     if isinstance(profile["education_history"], list) and profile["education_history"]:
         edu = profile["education_history"][-1]
@@ -252,22 +268,25 @@ def _normalize_profile(profile: dict[str, Any]) -> dict[str, Any]:
         profile["gpa"] = profile.get("gpa") if profile.get("gpa") is not None else edu.get("gpa")
         profile["gpa_scale"] = profile.get("gpa_scale") or edu.get("gpa_scale", "")
 
-    # 回填 language 摘要（按 test_type 取首个）
-    for test in profile.get("language_tests", []):
-        if not isinstance(test, dict):
+    # ---- 收拢平坦语言字段到 language_tests ----
+    tests = list(profile.get("language_tests") or [])
+    existing_types = {
+        str(t.get("test_type", "")).upper()
+        for t in tests if isinstance(t, dict)
+    }
+
+    for flat_key, test_type in _LANG_FLAT_TO_TEST_TYPE.items():
+        score = profile.get(flat_key)
+        if score is None:
             continue
-        test_type = str(test.get("test_type", "")).upper()
-        score = test.get("score")
-        if test_type == "IELTS" and profile.get("ielts") is None:
-            profile["ielts"] = score
-        elif test_type == "TOEFL" and profile.get("toefl") is None:
-            profile["toefl"] = score
-        elif test_type == "PTE" and profile.get("pte") is None:
-            profile["pte"] = score
-        elif test_type == "GRE" and profile.get("gre") is None:
-            profile["gre"] = score
-        elif test_type == "GMAT" and profile.get("gmat") is None:
-            profile["gmat"] = score
+        if test_type.upper() not in existing_types:
+            tests.append({"test_type": test_type, "score": score})
+        profile.pop(flat_key, None)
+
+    profile["language_tests"] = tests
+
+    # ---- 清理非 Schema 字段 ----
+    profile.pop("education_level", None)
 
     return profile
 
@@ -409,16 +428,17 @@ class LogoutView(APIView):
 # ===========================================================================
 
 class ChatView(APIView):
-    """留学申请答疑聊天端点（SSE 流式输出）。
+    """留学申请答疑聊天端点（SSE 流式输出 — Agent 版）。
 
-    采用 Server-Sent Events 协议，实时推送处理阶段、思考过程和回答文本。
+    基于 LangGraph ReAct Agent，LLM 自主决策是否调用工具。
 
     **SSE 事件类型**::
 
-        event: status       → {"stage": "...", "message": "🔍 正在分析问题类型…"}
-        event: reasoning    → {"content": "1. 分析用户问题…\\n2. …"}
-        event: answer       → {"content": "完整回答文本"}
-        event: meta         → {"confidence": 0.85, "sources": [...], "session_id": "..."}
+        event: thought      → {"content": "Agent 思考过程"}
+        event: tool_call    → {"tool": "search_knowledge_base", "args": {...}}
+        event: tool_result  → {"tool": "search_knowledge_base", "result_preview": "..."}
+        event: answer       → {"content": "最终回答文本"}
+        event: meta         → {"sources": [...], "tools_used": [...], "session_id": "..."}
         event: done         → {}
         event: error        → {"message": "错误信息"}
     """
@@ -426,9 +446,8 @@ class ChatView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request: Request) -> StreamingHttpResponse | Response:
-        """处理 POST 请求：执行 RAG 流式问答。"""
+        """处理 POST 请求：执行 Agent 流式问答。"""
         request_id = getattr(request, "request_id", "-")
-        # ------ 1. 输入校验 ------
         serializer = ChatQuerySerializer(data=request.data)
         if not serializer.is_valid():
             logger.warning(
@@ -443,68 +462,325 @@ class ChatView(APIView):
 
         validated: dict[str, Any] = serializer.validated_data
         question: str = validated["question"]
-        chat_history: list[dict[str, str]] = validated.get("chat_history", [])
         session_id: str = validated.get("session_id") or str(uuid.uuid4())
-        profile = UserProfile.objects.filter(user=request.user).first()
-        user_profile = profile.profile_data if profile else {}
+
         logger.info(
-            "chat request received | request_id=%s session_id=%s question_len=%d history_turns=%d has_profile=%s",
+            "chat request received | request_id=%s session_id=%s question_len=%d user=%s",
             request_id,
             session_id,
             len(question),
-            len(chat_history),
-            bool(user_profile),
+            request.user.username,
         )
 
-        # ------ 2. SSE 事件流生成器 ------
+        user_id: int = request.user.id
+
         def event_stream() -> Generator[str, None, None]:
+            from chat_api.chat_history import save_assistant_message, save_user_message
+
+            save_user_message(session_id, user_id, question)
+
             started = time.perf_counter()
             event_count = 0
-            status_count = 0
             has_error = False
+            answer_text = ""
+            all_sources: list[dict] = []
+            all_steps: list[dict] = []
             try:
-                runner = get_rag_runner()
+                from agent.core import get_agent_runner
+
+                runner = get_agent_runner()
                 for event_type, data in runner.stream(
-                    question,
-                    chat_history,
-                    user_profile=user_profile,
+                    question=question,
+                    user_id=user_id,
+                    session_id=session_id,
                 ):
-                    event_count += 1
-                    if event_type == "status":
-                        status_count += 1
-                    # 在 meta 事件中附加 session_id
-                    if event_type == "meta":
-                        data["session_id"] = session_id
-                    yield _format_sse(event_type, data)
+                    if event_type == "heartbeat":
+                        yield ": heartbeat\n\n"
+                    else:
+                        event_count += 1
+                        if event_type == "answer":
+                            answer_text = data.get("content", "")
+                        elif event_type == "meta":
+                            all_sources = data.get("sources", [])
+                        elif event_type in ("thought", "tool_call", "tool_result"):
+                            all_steps.append({"type": event_type, **data})
+                        yield _format_sse(event_type, data)
             except Exception:
                 has_error = True
-                logger.exception("RAG 流式执行异常")
+                logger.exception("Agent 流式执行异常")
                 yield _format_sse("error", {"message": "服务器内部错误，请稍后重试。"})
             finally:
+                if answer_text and not has_error:
+                    save_assistant_message(session_id, answer_text, all_steps, all_sources)
+                retrieval_mode = "-"
+                retrieval_elapsed_ms = -1
+                if all_sources:
+                    first_meta = (all_sources[0] or {}).get("metadata") or {}
+                    retrieval_mode = first_meta.get("_retrieval_mode", "-")
+                    retrieval_elapsed_ms = first_meta.get("_retrieval_elapsed_ms", -1)
                 elapsed_ms = (time.perf_counter() - started) * 1000
                 logger.info(
-                    "chat stream finished | request_id=%s session_id=%s elapsed_ms=%.1f events=%d status_events=%d error=%s",
+                    "chat stream finished | request_id=%s session_id=%s elapsed_ms=%.1f events=%d error=%s kb_hits=%d retrieval_mode=%s retrieval_ms=%s",
                     request_id,
                     session_id,
                     elapsed_ms,
                     event_count,
-                    status_count,
                     has_error,
+                    len(all_sources),
+                    retrieval_mode,
+                    retrieval_elapsed_ms,
                 )
 
-        # ------ 3. 返回 SSE 响应 ------
         response = StreamingHttpResponse(
             event_stream(),
             content_type="text/event-stream",
         )
         response["Cache-Control"] = "no-cache"
-        response["X-Accel-Buffering"] = "no"  # 禁止 Nginx 缓冲
+        response["X-Accel-Buffering"] = "no"
         return response
+
+
+# ===========================================================================
+# Human-in-the-Loop：恢复被 interrupt 暂停的 Agent 图执行
+# ===========================================================================
+
+class ChatResumeView(APIView):
+    """恢复因 Human-in-the-Loop 暂停的 Agent 图执行。
+
+    前端在用户通过冲突确认卡片做出选择后，调用此端点将选择结果
+    传回 Agent，图从 interrupt() 处恢复继续执行。
+
+    响应格式与 ChatView 相同（SSE 流式）。
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request: Request) -> StreamingHttpResponse | Response:
+        request_id = getattr(request, "request_id", "-")
+        serializer = ChatResumeSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {"errors": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        validated = serializer.validated_data
+        session_id: str = validated["session_id"]
+        user_choice: dict = validated["user_choice"]
+        user_id: int = request.user.id
+
+        logger.info(
+            "chat resume received | request_id=%s session_id=%s user=%s choice_fields=%s",
+            request_id,
+            session_id,
+            request.user.username,
+            list(user_choice.keys()),
+        )
+
+        def event_stream() -> Generator[str, None, None]:
+            from chat_api.chat_history import save_assistant_message
+
+            started = time.perf_counter()
+            event_count = 0
+            has_error = False
+            answer_text = ""
+            all_sources: list[dict] = []
+            all_steps: list[dict] = []
+            try:
+                from agent.core import get_agent_runner
+
+                runner = get_agent_runner()
+                for event_type, data in runner.resume(
+                    user_choice=user_choice,
+                    user_id=user_id,
+                    session_id=session_id,
+                ):
+                    if event_type == "heartbeat":
+                        yield ": heartbeat\n\n"
+                    else:
+                        event_count += 1
+                        if event_type == "answer":
+                            answer_text = data.get("content", "")
+                        elif event_type == "meta":
+                            all_sources = data.get("sources", [])
+                        elif event_type in ("thought", "tool_call", "tool_result"):
+                            all_steps.append({"type": event_type, **data})
+                        yield _format_sse(event_type, data)
+            except Exception:
+                has_error = True
+                logger.exception("Agent resume 流式执行异常")
+                yield _format_sse("error", {"message": "服务器内部错误，请稍后重试。"})
+            finally:
+                if answer_text and not has_error:
+                    save_assistant_message(session_id, answer_text, all_steps, all_sources)
+                retrieval_mode = "-"
+                retrieval_elapsed_ms = -1
+                if all_sources:
+                    first_meta = (all_sources[0] or {}).get("metadata") or {}
+                    retrieval_mode = first_meta.get("_retrieval_mode", "-")
+                    retrieval_elapsed_ms = first_meta.get("_retrieval_elapsed_ms", -1)
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                logger.info(
+                    "chat resume finished | request_id=%s session_id=%s elapsed_ms=%.1f events=%d error=%s kb_hits=%d retrieval_mode=%s retrieval_ms=%s",
+                    request_id,
+                    session_id,
+                    elapsed_ms,
+                    event_count,
+                    has_error,
+                    len(all_sources),
+                    retrieval_mode,
+                    retrieval_elapsed_ms,
+                )
+
+        response = StreamingHttpResponse(
+            event_stream(),
+            content_type="text/event-stream",
+        )
+        response["Cache-Control"] = "no-cache"
+        response["X-Accel-Buffering"] = "no"
+        return response
+
+
+# ===========================================================================
+# 聊天历史
+# ===========================================================================
+
+class ChatSessionsView(APIView):
+    """获取当前用户的会话列表。"""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request: Request) -> Response:
+        from chat_api.chat_history import list_sessions
+        sessions = list_sessions(request.user.id)
+        return Response({"sessions": sessions})
+
+
+class ChatHistoryView(APIView):
+    """获取指定会话的聊天历史。"""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request: Request, session_id: str) -> Response:
+        from chat_api.chat_history import load_history
+        from chat_api.models import ChatSession
+
+        if not ChatSession.objects.filter(id=session_id, user=request.user).exists():
+            return Response({"error": "会话不存在"}, status=status.HTTP_404_NOT_FOUND)
+
+        messages = load_history(session_id)
+        return Response({"session_id": session_id, "messages": messages})
+
+
+class ChatHistoryManageView(APIView):
+    """清空当前用户的所有聊天历史（短期记忆）。"""
+
+    permission_classes = [IsAuthenticated]
+
+    def delete(self, request: Request) -> Response:
+        from chat_api.chat_history import clear_all_history
+
+        session_count, message_count = clear_all_history(request.user.id)
+        return Response(
+            {
+                "deleted_sessions": session_count,
+                "deleted_messages": message_count,
+                "message": "短期记忆已清空",
+            }
+        )
+
+
+# ===========================================================================
+# 长期记忆管理
+# ===========================================================================
+
+class MemoryView(APIView):
+    """用户长期记忆管理。"""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request: Request) -> Response:
+        """获取当前用户的记忆条数。"""
+        from agent.memory_store import get_memory_store
+        store = get_memory_store()
+        count = store.count(request.user.id)
+        return Response({"count": count})
+
+    def delete(self, request: Request) -> Response:
+        """删除当前用户的所有长期记忆。"""
+        from agent.memory_store import get_memory_store
+        store = get_memory_store()
+        deleted = store.delete_all(request.user.id)
+        return Response({"deleted": deleted, "message": "长期记忆已清空"})
 
 
 # ===========================================================================
 # 文档上传
 # ===========================================================================
+
+
+def _ingest_with_pipeline(
+    *,
+    documents: list[Any],
+    doc_id: str,
+    filename: str,
+    uploader: str,
+    preset_faculty: str,
+    preset_programme: str,
+    rag_config: RAGConfig,
+) -> tuple[list[Any], list[Any]]:
+    """统一的入库流水线：parent-child 分块 → 标签 → 向量化 → 存 parent。
+
+    Returns:
+        (children, parents)
+    """
+    if rag_config.parent_child_enabled:
+        children, parents = split_documents_with_parents(
+            documents, doc_id=doc_id, config=rag_config,
+        )
+    else:
+        children = split_documents(documents, config=rag_config)
+        parents = []
+
+    FileUploadView._annotate_chunks(
+        chunks=children,
+        doc_id=doc_id,
+        filename=filename,
+        uploader=uploader,
+    )
+
+    if rag_config.tagging_enabled and children:
+        children, _doc_tags = tag_chunks(
+            children,
+            config=rag_config,
+            preset_faculty=preset_faculty,
+            preset_programme=preset_programme,
+        )
+    elif preset_faculty or preset_programme:
+        for c in children:
+            c.metadata["faculty"] = preset_faculty
+            c.metadata["programme"] = preset_programme
+
+    retriever = VectorRetriever()
+    try:
+        retriever.ingest(children)
+    finally:
+        retriever.close()
+
+    if parents:
+        parent_objs = [
+            KnowledgeParentChunk(
+                parent_id=p.metadata["parent_id"],
+                doc_id=doc_id,
+                content=p.page_content,
+                chunk_index=p.metadata.get("chunk_index", 0),
+            )
+            for p in parents
+        ]
+        KnowledgeParentChunk.objects.bulk_create(parent_objs, ignore_conflicts=True)
+
+    return children, parents
+
 
 class FileUploadView(APIView):
     """文档上传端点。
@@ -515,6 +791,31 @@ class FileUploadView(APIView):
     parser_classes = [MultiPartParser, FormParser]
     ALLOWED_EXTENSIONS: set[str] = {".pdf"}
     permission_classes = [IsAuthenticated]
+
+    _PDF_META_BLACKLIST = {
+        "source", "page", "moddate", "creationdate", "creator", "producer",
+        "author", "title", "subject", "keywords", "trapped",
+        "modDate", "creationDate",
+    }
+
+    @staticmethod
+    def _annotate_chunks(
+        chunks: list[Any],
+        doc_id: str,
+        filename: str,
+        uploader: str,
+    ) -> None:
+        for idx, chunk in enumerate(chunks):
+            raw_meta = dict(getattr(chunk, "metadata", {}) or {})
+            meta = {
+                k: v for k, v in raw_meta.items()
+                if k not in FileUploadView._PDF_META_BLACKLIST
+            }
+            meta["doc_id"] = doc_id
+            meta["chunk_id"] = idx
+            meta["filename"] = filename
+            meta["uploaded_by"] = uploader
+            chunk.metadata = meta
 
     def post(self, request: Request) -> Response:
         """处理 POST 请求：上传文档并写入向量数据库。"""
@@ -556,36 +857,69 @@ class FileUploadView(APIView):
             )
 
         try:
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-                for chunk in uploaded_file.chunks():
-                    tmp.write(chunk)
-                tmp_path: str = tmp.name
+            upload_dir = Path(settings.MEDIA_ROOT) / "knowledge_base"
+            upload_dir.mkdir(parents=True, exist_ok=True)
 
-            documents = load_pdf(tmp_path)
-            chunks = split_documents(documents)
+            doc_id = str(uuid.uuid4())
+            stored_name = f"{doc_id}{suffix}"
+            stored_path = upload_dir / stored_name
+            hasher = hashlib.sha256()
+            with stored_path.open("wb") as target:
+                for chunk in uploaded_file.chunks():
+                    target.write(chunk)
+                    hasher.update(chunk)
+            file_hash = hasher.hexdigest()
+
+            preset_faculty = request.data.get("faculty", "").strip()
+            preset_programme = request.data.get("programme", "").strip()
+            rag_config: RAGConfig = get_config()
+
+            documents = load_pdf(stored_path)
+            children, parents = _ingest_with_pipeline(
+                documents=documents,
+                doc_id=doc_id,
+                filename=filename,
+                uploader=request.user.username,
+                preset_faculty=preset_faculty,
+                preset_programme=preset_programme,
+                rag_config=rag_config,
+            )
             logger.info(
-                "文件 '%s' 加载完成: %d 页 → %d 块",
-                filename, len(documents), len(chunks),
+                "文件 '%s' 加载完成: %d 页 → %d children, %d parents",
+                filename, len(documents), len(children), len(parents),
             )
 
-            retriever = VectorRetriever()
-            retriever.ingest(chunks)
-            retriever.close()
+            faculty_final = (children[0].metadata.get("faculty", "") if children else preset_faculty)
+            programme_final = (children[0].metadata.get("programme", "") if children else preset_programme)
 
-            Path(tmp_path).unlink(missing_ok=True)
+            kb_doc = KnowledgeDocument.objects.create(
+                id=doc_id,
+                uploader=request.user,
+                filename=filename,
+                file_hash=file_hash,
+                stored_path=str(stored_path),
+                chunk_count=len(children),
+                vector_count=len(children),
+                faculty=faculty_final,
+                programme=programme_final,
+                status=KnowledgeDocument.Status.ACTIVE,
+            )
 
             response_data: dict[str, Any] = {
                 "message": "文件上传并入库成功",
                 "filename": filename,
-                "chunk_count": len(chunks),
+                "chunk_count": len(children),
+                "document_id": str(kb_doc.id),
             }
             out_serializer = FileUploadResponseSerializer(data=response_data)
             out_serializer.is_valid(raise_exception=True)
             logger.info(
-                "upload completed | request_id=%s filename=%s chunk_count=%d elapsed_ms=%.1f",
+                "upload completed | request_id=%s doc_id=%s filename=%s children=%d parents=%d elapsed_ms=%.1f",
                 request_id,
+                kb_doc.id,
                 filename,
-                len(chunks),
+                len(children),
+                len(parents),
                 (time.perf_counter() - started) * 1000,
             )
             return Response(out_serializer.validated_data, status=status.HTTP_200_OK)
@@ -601,6 +935,126 @@ class FileUploadView(APIView):
                 {"error": "文件处理失败，请检查文件格式后重试。"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+class AdminKnowledgeDocumentsView(APIView):
+    """管理员知识库文档台账查询。"""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request: Request) -> Response:
+        if _get_role(request) != "admin":
+            return Response({"error": "仅管理员可访问。"}, status=status.HTTP_403_FORBIDDEN)
+
+        docs = (
+            KnowledgeDocument.objects.select_related("uploader")
+            .order_by("-updated_at")[:200]
+        )
+        data = [
+            {
+                "document_id": str(doc.id),
+                "filename": doc.filename,
+                "file_hash": doc.file_hash,
+                "chunk_count": doc.chunk_count,
+                "vector_count": doc.vector_count,
+                "faculty": doc.faculty,
+                "programme": doc.programme,
+                "status": doc.status,
+                "uploader": doc.uploader.username if doc.uploader else "",
+                "created_at": doc.created_at,
+                "updated_at": doc.updated_at,
+            }
+            for doc in docs
+        ]
+        return Response({"documents": data})
+
+
+class AdminKnowledgeDocumentDetailView(APIView):
+    """管理员删除/重建指定知识库文档。"""
+
+    permission_classes = [IsAuthenticated]
+
+    def delete(self, request: Request, doc_id: str) -> Response:
+        if _get_role(request) != "admin":
+            return Response({"error": "仅管理员可访问。"}, status=status.HTTP_403_FORBIDDEN)
+        try:
+            doc = KnowledgeDocument.objects.get(id=doc_id)
+        except KnowledgeDocument.DoesNotExist:
+            return Response({"error": "文档不存在。"}, status=status.HTTP_404_NOT_FOUND)
+
+        doc_id_str = str(doc.id)
+        retriever = VectorRetriever()
+        try:
+            deleted_vectors = retriever.delete_by_doc_id(doc_id_str)
+        finally:
+            retriever.close()
+
+        KnowledgeParentChunk.objects.filter(doc_id=doc_id_str).delete()
+
+        doc.status = KnowledgeDocument.Status.DELETED
+        doc.vector_count = 0
+        doc.save(update_fields=["status", "vector_count", "updated_at"])
+        return Response(
+            {
+                "document_id": str(doc.id),
+                "deleted_vectors": deleted_vectors,
+                "message": "文档已删除并从知识库移除",
+            }
+        )
+
+    def post(self, request: Request, doc_id: str) -> Response:
+        """重建指定文档向量（路径: /api/admin/kb/documents/{doc_id}/rebuild）。"""
+        if not request.path.endswith("/rebuild"):
+            return Response({"error": "不支持的操作。"}, status=status.HTTP_405_METHOD_NOT_ALLOWED)
+        if _get_role(request) != "admin":
+            return Response({"error": "仅管理员可访问。"}, status=status.HTTP_403_FORBIDDEN)
+        try:
+            doc = KnowledgeDocument.objects.get(id=doc_id)
+        except KnowledgeDocument.DoesNotExist:
+            return Response({"error": "文档不存在。"}, status=status.HTTP_404_NOT_FOUND)
+
+        stored_path = Path(doc.stored_path)
+        if not stored_path.exists():
+            return Response({"error": "文档文件不存在，无法重建。"}, status=status.HTTP_400_BAD_REQUEST)
+
+        rag_config: RAGConfig = get_config()
+        doc_id_str = str(doc.id)
+
+        retriever = VectorRetriever()
+        try:
+            retriever.delete_by_doc_id(doc_id_str)
+        finally:
+            retriever.close()
+
+        KnowledgeParentChunk.objects.filter(doc_id=doc_id_str).delete()
+
+        documents = load_pdf(stored_path)
+        children, parents = _ingest_with_pipeline(
+            documents=documents,
+            doc_id=doc_id_str,
+            filename=doc.filename,
+            uploader=request.user.username,
+            preset_faculty=doc.faculty,
+            preset_programme=doc.programme,
+            rag_config=rag_config,
+        )
+
+        faculty_final = (children[0].metadata.get("faculty", "") if children else doc.faculty)
+        programme_final = (children[0].metadata.get("programme", "") if children else doc.programme)
+
+        doc.status = KnowledgeDocument.Status.ACTIVE
+        doc.chunk_count = len(children)
+        doc.vector_count = len(children)
+        doc.faculty = faculty_final
+        doc.programme = programme_final
+        doc.save(update_fields=["status", "chunk_count", "vector_count", "faculty", "programme", "updated_at"])
+        return Response(
+            {
+                "document_id": doc_id_str,
+                "chunk_count": len(children),
+                "message": "文档重建成功",
+            }
+        )
 
 
 class ProfileUploadView(APIView):
@@ -633,12 +1087,10 @@ class ProfileUploadView(APIView):
             upload_dir = Path(settings.MEDIA_ROOT) / "user_uploads"
             upload_dir.mkdir(parents=True, exist_ok=True)
 
-            # 上传新简历时，清理该用户旧的画像与解析任务，避免新旧数据混杂
+            # 上传新简历时，清理该用户旧的解析任务和文件（画像保留，交由 diff 合并）
             old_jobs = list(ResumeParseJob.objects.filter(user=request.user))
             old_filenames = [j.stored_filename for j in old_jobs if j.stored_filename]
             ResumeParseJob.objects.filter(user=request.user).delete()
-            UserProfile.objects.filter(user=request.user).delete()
-            ProfileVersion.objects.filter(user=request.user).delete()
             for old_name in old_filenames:
                 old_path = upload_dir / old_name
                 if old_path.exists() and old_path.is_file():
@@ -778,19 +1230,36 @@ class ProfileParseView(APIView):
                 ],
             )
 
-            # 自动落库用户画像，用户仅在必要时补充字段
-            UserProfile.objects.update_or_create(
-                user=request.user,
-                defaults={
-                    "profile_data": profile,
-                    "source": "resume_auto",
-                },
-            )
-            ProfileVersion.objects.create(
-                user=request.user,
-                profile_data=profile,
-                source="resume_auto",
-            )
+            # diff 合并：新字段自动追加，冲突字段交给前端 UI 确认
+            existing_obj = UserProfile.objects.filter(user=request.user).first()
+            existing_data = (existing_obj.profile_data or {}) if existing_obj else {}
+
+            from agent.tools.resume import _diff_profiles
+            diff = _diff_profiles(existing_data, profile)
+
+            if diff["auto_applied"]:
+                merged = existing_data.copy()
+                merged.update(diff["auto_applied"])
+                profile_obj, _ = UserProfile.objects.update_or_create(
+                    user=request.user,
+                    defaults={"profile_data": merged, "source": "resume_auto"},
+                )
+                ProfileVersion.objects.create(
+                    user=request.user,
+                    profile_data=merged,
+                    source="resume_auto_apply",
+                )
+            elif not existing_obj:
+                UserProfile.objects.create(
+                    user=request.user,
+                    profile_data=profile,
+                    source="resume_auto",
+                )
+                ProfileVersion.objects.create(
+                    user=request.user,
+                    profile_data=profile,
+                    source="resume_auto",
+                )
 
             return Response(
                 {
@@ -803,8 +1272,10 @@ class ProfileParseView(APIView):
                     "follow_up_questions": [],
                     "confidence": confidence,
                     "method": method,
-                    "needs_user_input": needs_user_input,
                     "auto_saved": True,
+                    "auto_applied": diff["auto_applied"],
+                    "conflicts": diff["conflicts"],
+                    "unchanged": diff["unchanged"],
                     "required_fields": settings.PROFILE_REQUIRED_FIELDS,
                     "low_confidence_threshold": settings.PROFILE_LOW_CONFIDENCE_THRESHOLD,
                 },

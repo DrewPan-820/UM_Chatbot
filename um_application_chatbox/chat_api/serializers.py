@@ -45,6 +45,7 @@ class FileUploadResponseSerializer(serializers.Serializer):
     message = serializers.CharField(help_text="操作结果描述")
     filename = serializers.CharField(help_text="上传的文件名")
     chunk_count = serializers.IntegerField(help_text="切分后的文档块数量")
+    document_id = serializers.CharField(required=False, allow_blank=True)
 
 
 class RegisterSerializer(serializers.Serializer):
@@ -66,6 +67,18 @@ class LoginSerializer(serializers.Serializer):
 
     username = serializers.CharField(max_length=150)
     password = serializers.CharField(max_length=128, write_only=True)
+
+
+class ChatResumeSerializer(serializers.Serializer):
+    """恢复被 interrupt 暂停的 Agent 图执行。"""
+
+    session_id = serializers.CharField(
+        max_length=64,
+        help_text="被暂停的会话 ID",
+    )
+    user_choice = serializers.DictField(
+        help_text="用户在冲突卡片中选择的最终字段值",
+    )
 
 
 class ProfileConfirmSerializer(serializers.Serializer):

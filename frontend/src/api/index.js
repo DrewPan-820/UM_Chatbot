@@ -75,21 +75,24 @@ export async function logout() {
 }
 
 /**
- * SSE 流式聊天接口
+ * SSE 流式聊天接口（Agent 版）
  *
  * 通过 fetch + ReadableStream 消费后端 Server-Sent Events，
- * 实时回调各阶段事件。
+ * 实时回调 Agent 各阶段事件。
  *
  * @param {string} question        - 用户提问
- * @param {Array}  chatHistory     - 对话历史
- * @param {string} sessionId       - 会话 ID
+ * @param {Array}  chatHistory     - 对话历史（保留兼容，Agent 通过 session 管理历史）
+ * @param {string} sessionId       - 会话 ID（用于 Agent 多轮状态持久化）
  * @param {Object} callbacks       - 事件回调
- * @param {Function} callbacks.status    - ({stage, message}) => void
- * @param {Function} callbacks.reasoning - ({content}) => void
- * @param {Function} callbacks.answer    - ({content}) => void
- * @param {Function} callbacks.meta      - ({confidence, sources, session_id}) => void
- * @param {Function} callbacks.done      - ({}) => void
- * @param {Function} callbacks.error     - ({message}) => void
+ * @param {Function} callbacks.thought     - ({content}) => void  Agent 思考过程
+ * @param {Function} callbacks.tool_call   - ({tool, args}) => void  工具调用
+ * @param {Function} callbacks.tool_result - ({tool, result_preview}) => void  工具结果
+ * @param {Function} callbacks.answer      - ({content}) => void  最终回答
+ * @param {Function} callbacks.meta        - ({sources, tools_used, session_id}) => void
+ * @param {Function} callbacks.done        - ({}) => void
+ * @param {Function} callbacks.error       - ({message}) => void
+ * @param {Function} callbacks.status      - ({stage, message}) => void  兼容旧版
+ * @param {Function} callbacks.reasoning   - ({content}) => void  兼容旧版
  */
 export async function sendMessageStream(
   question,
@@ -160,20 +163,93 @@ export async function sendMessageStream(
 }
 
 /**
+ * 恢复被 Human-in-the-Loop 暂停的 Agent 执行（SSE 流式）
+ *
+ * 用户在冲突确认卡片中做出选择后，调用此函数将选择结果传回后端，
+ * Agent 从 interrupt() 处恢复继续执行。
+ *
+ * @param {string} sessionId    - 被暂停的会话 ID
+ * @param {Object} userChoice   - 用户选择的最终字段值
+ * @param {Object} callbacks    - SSE 事件回调（同 sendMessageStream）
+ */
+export async function resumeChat(sessionId, userChoice, callbacks = {}) {
+  const token = getAuthToken()
+  const role = getCurrentRole()
+  const response = await fetch('/api/chat/resume', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Token ${token}` } : {}),
+      'X-User-Role': role,
+    },
+    body: JSON.stringify({
+      session_id: sessionId,
+      user_choice: userChoice,
+    }),
+  })
+
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}: ${response.statusText}`)
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+
+    buffer += decoder.decode(value, { stream: true })
+
+    const parts = buffer.split('\n\n')
+    buffer = parts.pop()
+
+    for (const part of parts) {
+      if (!part.trim()) continue
+
+      let eventType = ''
+      let dataStr = ''
+
+      for (const line of part.split('\n')) {
+        if (line.startsWith('event: ')) {
+          eventType = line.slice(7).trim()
+        } else if (line.startsWith('data: ')) {
+          dataStr = line.slice(6)
+        }
+      }
+
+      if (eventType && dataStr) {
+        try {
+          const data = JSON.parse(dataStr)
+          if (callbacks[eventType]) {
+            callbacks[eventType](data)
+          }
+        } catch (e) {
+          console.warn('[SSE resume] JSON 解析失败:', e, dataStr)
+        }
+      }
+    }
+  }
+}
+
+/**
  * 上传文档文件
  * @param {File} file - 要上传的文件
  * @param {Function} onProgress - 上传进度回调
  * @returns {Promise<{message: string, filename: string, chunk_count: number}>}
  */
-export async function uploadDocument(file, onProgress = null) {
+export async function uploadDocument(file, onProgress = null, { faculty = '', programme = '' } = {}) {
   const formData = new FormData()
   formData.append('file', file)
+  if (faculty) formData.append('faculty', faculty)
+  if (programme) formData.append('programme', programme)
 
   const { data } = await apiClient.post('/upload', formData, {
     headers: {
       'Content-Type': 'multipart/form-data',
     },
-    timeout: 300000,
+    timeout: 600000,
     onUploadProgress: onProgress
       ? (e) => onProgress(Math.round((e.loaded / e.total) * 100))
       : undefined,
@@ -239,6 +315,46 @@ export async function fetchMyProfileJobs() {
 
 export async function fetchAdminProfileJobs() {
   const { data } = await apiClient.get('/admin/profile-jobs')
+  return data
+}
+
+export async function fetchAdminKnowledgeDocuments() {
+  const { data } = await apiClient.get('/admin/kb/documents')
+  return data
+}
+
+export async function deleteAdminKnowledgeDocument(documentId) {
+  const { data } = await apiClient.delete(`/admin/kb/documents/${documentId}`)
+  return data
+}
+
+export async function rebuildAdminKnowledgeDocument(documentId) {
+  const { data } = await apiClient.post(`/admin/kb/documents/${documentId}/rebuild`)
+  return data
+}
+
+export async function fetchChatSessions() {
+  const { data } = await apiClient.get('/chat/sessions')
+  return data
+}
+
+export async function fetchChatHistory(sessionId) {
+  const { data } = await apiClient.get(`/chat/history/${sessionId}`)
+  return data
+}
+
+export async function clearAllChatHistory() {
+  const { data } = await apiClient.delete('/chat/history')
+  return data
+}
+
+export async function fetchMemoryCount() {
+  const { data } = await apiClient.get('/memory')
+  return data
+}
+
+export async function clearAllMemory() {
+  const { data } = await apiClient.delete('/memory')
   return data
 }
 

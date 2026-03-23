@@ -3,10 +3,16 @@ um_application_chatbox/env
 frontend/node_modules/
 frontend/dist/
 um_application_chatbox/db.sqlite3
+um_application_chatbox/data/
 um_application_chatbox/logs/
 um_application_chatbox/media/
+data/
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
 **/__pycache__/
 *.pyc
 .DS_Store
-
 RAG-Challenge-2/
+*.ipynb

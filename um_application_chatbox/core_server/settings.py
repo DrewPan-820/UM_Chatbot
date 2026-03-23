@@ -7,6 +7,12 @@ Django settings for um_application_chatbox project.
 import os
 from pathlib import Path
 
+try:
+    import pymysql
+    pymysql.install_as_MySQLdb()
+except ImportError:
+    pass
+
 # ---------------------------------------------------------------------------
 # 基础路径
 # ---------------------------------------------------------------------------
@@ -102,14 +108,51 @@ TEMPLATES: list[dict] = [
 ]
 
 # ---------------------------------------------------------------------------
-# 数据库 (此项目以 RAG 为核心，使用轻量 SQLite 即可)
+# 数据库（MySQL via docker-compose）
 # ---------------------------------------------------------------------------
 DATABASES: dict = {
     "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
+        "ENGINE": "django.db.backends.mysql",
+        "NAME": os.getenv("MYSQL_DATABASE", "um_chatbot"),
+        "USER": os.getenv("MYSQL_USER", "root"),
+        "PASSWORD": os.getenv("MYSQL_PASSWORD", ""),
+        "HOST": os.getenv("MYSQL_HOST", "127.0.0.1"),
+        "PORT": os.getenv("MYSQL_PORT", "3307"),
+        "OPTIONS": {
+            "charset": "utf8mb4",
+            "init_command": "SET sql_mode='STRICT_TRANS_TABLES'",
+        },
     }
 }
+
+# ---------------------------------------------------------------------------
+# Redis 缓存
+# ---------------------------------------------------------------------------
+_REDIS_URL = os.getenv("REDIS_URL", "")
+if _REDIS_URL:
+    CACHES: dict = {
+        "default": {
+            "BACKEND": "django_redis.cache.RedisCache",
+            "LOCATION": _REDIS_URL,
+            "OPTIONS": {
+                "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            },
+        }
+    }
+
+# ---------------------------------------------------------------------------
+# Memory 配置（聊天记录 + 长期记忆）
+# ---------------------------------------------------------------------------
+CHAT_MAX_MESSAGES_PER_SESSION: int = int(os.getenv("CHAT_MAX_MESSAGES_PER_SESSION", "20"))
+CHAT_REDIS_TTL_SECONDS: int = int(os.getenv("CHAT_REDIS_TTL_SECONDS", "3600"))
+CHAT_TRIM_MAX_TOKENS: int = int(os.getenv("CHAT_TRIM_MAX_TOKENS", "8000"))
+
+MEMORY_WEAVIATE_COLLECTION: str = os.getenv("MEMORY_WEAVIATE_COLLECTION", "UserMemory")
+MEMORY_MAX_PER_USER: int = int(os.getenv("MEMORY_MAX_PER_USER", "100"))
+MEMORY_SEARCH_LIMIT: int = int(os.getenv("MEMORY_SEARCH_LIMIT", "5"))
+MEMORY_AUTO_INJECT_LIMIT: int = int(os.getenv("MEMORY_AUTO_INJECT_LIMIT", "5"))
+MEMORY_STALE_DAYS: int = int(os.getenv("MEMORY_STALE_DAYS", "90"))
+MEMORY_STALE_MIN_ACCESS: int = int(os.getenv("MEMORY_STALE_MIN_ACCESS", "3"))
 
 # ---------------------------------------------------------------------------
 # 密码校验
@@ -226,6 +269,11 @@ LOGGING: dict = {
             "propagate": False,
         },
         "rag_engine": {
+            "handlers": ["console", "app_file", "error_file"],
+            "level": LOG_LEVEL,
+            "propagate": False,
+        },
+        "agent": {
             "handlers": ["console", "app_file", "error_file"],
             "level": LOG_LEVEL,
             "propagate": False,

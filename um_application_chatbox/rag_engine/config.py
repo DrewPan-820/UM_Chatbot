@@ -58,17 +58,65 @@ class RAGConfig:
         default_factory=lambda: os.getenv("WEAVIATE_TEXT_KEY", "text"),
     )
 
-    # --- Splitter ---
+    # --- Splitter (child chunks — 用于检索的小块) ---
     chunk_size: int = field(
-        default_factory=lambda: int(os.getenv("CHUNK_SIZE", "1000")),
+        default_factory=lambda: int(os.getenv("CHUNK_SIZE", "500")),
     )
     chunk_overlap: int = field(
-        default_factory=lambda: int(os.getenv("CHUNK_OVERLAP", "200")),
+        default_factory=lambda: int(os.getenv("CHUNK_OVERLAP", "100")),
+    )
+
+    # --- Parent-Child Chunking ---
+    parent_child_enabled: bool = field(
+        default_factory=lambda: os.getenv("PARENT_CHILD_ENABLED", "True").lower() in ("true", "1"),
+    )
+    parent_chunk_size: int = field(
+        default_factory=lambda: int(os.getenv("PARENT_CHUNK_SIZE", "2000")),
+    )
+    parent_chunk_overlap: int = field(
+        default_factory=lambda: int(os.getenv("PARENT_CHUNK_OVERLAP", "200")),
+    )
+
+    # --- Auto-Tagging ---
+    tagging_enabled: bool = field(
+        default_factory=lambda: os.getenv("TAGGING_ENABLED", "True").lower() in ("true", "1"),
+    )
+    tagging_batch_size: int = field(
+        default_factory=lambda: int(os.getenv("TAGGING_BATCH_SIZE", "5")),
     )
 
     # --- Retriever ---
     retrieval_top_k: int = field(
         default_factory=lambda: int(os.getenv("RETRIEVAL_TOP_K", "4")),
+    )
+    retrieval_mode: str = field(
+        default_factory=lambda: os.getenv("RETRIEVAL_MODE", "vector").strip().lower(),
+    )
+    hybrid_bm25_candidates: int = field(
+        default_factory=lambda: int(os.getenv("HYBRID_BM25_CANDIDATES", "12")),
+    )
+    hybrid_vector_candidates: int = field(
+        default_factory=lambda: int(os.getenv("HYBRID_VECTOR_CANDIDATES", "12")),
+    )
+    hybrid_merge_alpha: float = field(
+        default_factory=lambda: float(os.getenv("HYBRID_MERGE_ALPHA", "0.5")),
+    )
+
+    # --- Local Embedding HTTP Service ---
+    embedding_api_base: str = field(
+        default_factory=lambda: os.getenv("EMBEDDING_API_BASE", "").strip(),
+    )
+    embedding_api_key: str = field(
+        default_factory=lambda: os.getenv("EMBEDDING_API_KEY", "").strip(),
+    )
+    embedding_api_model: str = field(
+        default_factory=lambda: os.getenv("EMBEDDING_MODEL", "").strip(),
+    )
+    embedding_api_path: str = field(
+        default_factory=lambda: os.getenv("EMBEDDING_API_PATH", "/embeddings").strip() or "/embeddings",
+    )
+    embedding_api_timeout_seconds: float = field(
+        default_factory=lambda: float(os.getenv("EMBEDDING_API_TIMEOUT_SECONDS", "20")),
     )
 
     # =====================================================================
@@ -84,6 +132,21 @@ class RAGConfig:
     )
     reranker_sample_size: int = field(
         default_factory=lambda: int(os.getenv("RERANKER_SAMPLE_SIZE", "10")),
+    )
+    reranker_api_base: str = field(
+        default_factory=lambda: os.getenv("RERANKER_API_BASE", "").strip(),
+    )
+    reranker_api_key: str = field(
+        default_factory=lambda: os.getenv("RERANKER_API_KEY", "").strip(),
+    )
+    reranker_api_model: str = field(
+        default_factory=lambda: os.getenv("RERANKER_MODEL", "").strip(),
+    )
+    reranker_api_path: str = field(
+        default_factory=lambda: os.getenv("RERANKER_API_PATH", "/rerank").strip() or "/rerank",
+    )
+    reranker_api_timeout_seconds: float = field(
+        default_factory=lambda: float(os.getenv("RERANKER_API_TIMEOUT_SECONDS", "20")),
     )
 
     # --- Grader（相关性评分阈值） ---
