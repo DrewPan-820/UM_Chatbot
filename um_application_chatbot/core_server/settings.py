@@ -1,5 +1,5 @@
 """
-Django settings for um_application_chatbox project.
+Django settings for um_application_chatbot project.
 
 留学申请答疑 Agentic RAG 聊天机器人 - 后端服务配置
 """

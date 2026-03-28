@@ -1,0 +1,11 @@
+# Conda 环境名：chatbot（与旧名 chatbox 区分）
+# 用法：在项目根目录执行  conda env create -f environment.yml
+name: chatbot
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - -r um_application_chatbot/requirements.txt

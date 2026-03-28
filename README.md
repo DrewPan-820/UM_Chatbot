@@ -136,7 +136,7 @@ um-chatbot/
 │       │   ├── FileUpload.vue     # 管理员知识库文档上传
 │       │   └── AdminKnowledge*.vue # 管理员知识库管理
 │       └── api/index.js           # API 层
-├── um_application_chatbox/        # Django 后端
+├── um_application_chatbot/        # Django 后端
 │   ├── agent/                     # Agent Core 层
 │   │   ├── core.py                # AgentRunner（ReAct 循环 + SSE 流式）
 │   │   ├── prompt.py              # System Prompt
@@ -166,10 +166,21 @@ um-chatbot/
 
 ## 快速启动
 
+### Python 环境（Conda，推荐环境名 `chatbot`）
+
+在项目根目录：
+
+```bash
+conda env create -f environment.yml   # 创建名为 chatbot 的环境并安装依赖
+conda activate chatbot
+```
+
+若已有环境需改名，可新建：`conda create -n chatbot --clone 旧环境名` 后删除旧环境。
+
 ### 后端
 
 ```bash
-cd um_application_chatbox
+cd um_application_chatbot
 cp env.example env     # 配置环境变量
 python manage.py migrate
 python manage.py runserver 7100
@@ -190,7 +201,7 @@ npm run dev
 
 ## 环境变量
 
-位于 `um_application_chatbox/env`（参考 `env.example`）：
+位于 `um_application_chatbot/env`（参考 `env.example`）：
 
 | 变量 | 说明 |
 |------|------|

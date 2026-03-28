@@ -6,7 +6,7 @@
     <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
       <div class="sidebar-header">
         <el-icon class="logo-icon" :size="24"><ChatDotRound /></el-icon>
-        <h2 v-show="!sidebarCollapsed">UM Chatbox</h2>
+        <h2 v-show="!sidebarCollapsed">UM Chatbot</h2>
       </div>
 
       <div class="sidebar-body">

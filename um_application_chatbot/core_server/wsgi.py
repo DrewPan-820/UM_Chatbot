@@ -1,5 +1,5 @@
 """
-WSGI config for um_application_chatbox project.
+WSGI config for um_application_chatbot project.
 
 It exposes the WSGI callable as a module-level variable named ``application``.
 """

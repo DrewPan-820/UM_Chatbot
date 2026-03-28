@@ -5,7 +5,7 @@
       <!-- 欢迎消息 -->
       <div v-if="messages.length === 0" class="welcome-message">
         <el-icon :size="48" color="#58a6ff"><ChatDotRound /></el-icon>
-        <h2>UM Application Chatbox</h2>
+        <h2>UM Application Chatbot</h2>
         <p>你好！我是留学申请顾问 AI 助手。请先在左侧上传相关文档，然后向我提问。</p>
         <div class="quick-questions">
           <el-tag

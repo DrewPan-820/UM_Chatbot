@@ -1,5 +1,5 @@
 """
-ASGI config for um_application_chatbox project.
+ASGI config for um_application_chatbot project.
 
 It exposes the ASGI callable as a module-level variable named ``application``.
 """
